@@ -348,70 +348,6 @@ def depth_html(r):
     return f"<br><span class='bl'>Ligt nu, gemeten door het gebied: {escape(c)}{escape(new)}</span><span class='fine'>{escape(upd)}</span>"
 
 
-def opening_soon(results, today, horizon=7):
-    end = (datetime.strptime(today, "%Y-%m-%d") + timedelta(days=horizon)).strftime("%Y-%m-%d")
-    out = []
-    for x in results:
-        r = x["r"]
-        if x["days"] and x["days"][0]["status"] == "open":
-            continue
-        st = r.get("st") or {}
-        cands = []
-        if st.get("start"):
-            cands.append((st["start"], "seizoensstart volgens het gebied (Switzerland Tourism)"))
-        if r["maybe"]:
-            cands.append((r["maybe"], "voorwaardelijk volgens Magic Pass, bij genoeg sneeuw"))
-        if r["opens"]:
-            cands.append((r["opens"], "geplande opening volgens Magic Pass"))
-        cands = [c for c in cands if today <= c[0] <= end]
-        if cands:
-            d, t = min(cands)
-            out.append((d, x, t, bool(r["opens"]) and d < r["opens"]))
-    return sorted(out, key=lambda z: (z[0], z[1]["r"]["name"]))
-
-
-def opening_card(results, today):
-    m = LIVE_META
-    h = ["<section class='card'><h2>Nu open volgens Magic Pass</h2>"]
-    if not m["ok"]:
-        h.append("<p class='fine'>De live openingsstatus van Magic Pass kon niet worden opgehaald. Ik gebruik de data in resorts.csv, "
-                 "die verouderd kan zijn. Check magicpass.ch/fr/stations/opening.</p>")
-    else:
-        rows = sorted([x for x in results if (x["r"].get("live") or {}).get("km") and x["r"]["live"]["km"][0] > 0],
-                      key=lambda x: -x["r"]["live"]["km"][0])
-        li = "".join(f"<li><b>{escape(x['r']['name'])}</b>: {escape(live_txt(x['r']))}</li>" for x in rows) \
-            or "<li>Geen enkel gebied heeft nu pistes open.</li>"
-        h.append(f"<ul>{li}</ul><p class='fine'>Live opgehaald om {m['time']} bij Magic Pass (installaties en kilometer piste open). "
-                 "Een gebied met 0 km piste telt als dicht voor skiën.</p>")
-        if m["unmatched"]:
-            h.append("<p class='fine'>Niet teruggevonden op de Magic Pass-pagina (data uit resorts.csv): "
-                     + escape(", ".join(m["unmatched"])) + ".</p>")
-    soon = opening_soon(results, today)
-    h.append("<h3 style='font-size:.95rem;margin:12px 0 4px'>Opent binnen 7 dagen</h3>")
-    if soon:
-        h.append("<ul>")
-        for d, x, t, early in soon:
-            r = x["r"]
-            dd = f"{d[8:]}/{d[5:7]}"
-            snow = f"; onderaan +{x['ahead_b'][0]:.0f} cm verwacht (72 u)" if x.get("ahead_b") else ""
-            links = []
-            if (r.get("live") or {}).get("url"):
-                links.append(f"<a href='{escape(r['live']['url'])}'>Magic Pass</a>")
-            if (r.get("st") or {}).get("url"):
-                links.append(f"<a href='{escape(r['st']['url'])}'>sneeuwrapport</a>")
-            early_t = f" <b>(vroeger dan de officiële datum {r['opens'][8:]}/{r['opens'][5:7]})</b>" if early else ""
-            h.append(f"<li>{dd}: <b>{escape(r['name'])}</b>, {t}{early_t}{snow}"
-                     + (f" ({', '.join(links)})" if links else "") + "</li>")
-        h.append("</ul>")
-    else:
-        h.append("<p class='fine' style='margin:0'>Geen gebied met een geplande of voorwaardelijke opening in de komende 7 dagen.</p>")
-    h.append("<p class='fine'>Vervroegde openingen worden vaak pas op de sociale media of de eigen site van het gebied aangekondigd. "
-             "Die kan ik niet automatisch lezen: check de links hierboven of de socials van het gebied. "
-             f"Seizoensstarts komen van Switzerland Tourism ({ST_META['time'] or 'niet opgehaald'}, gemeld door de gebieden).</p></section>")
-    return "".join(h)
-
-
-
 def api_get(params, tries=3):
     url = API + "?" + urllib.parse.urlencode(params, safe=",")
     for t in range(tries):
@@ -651,6 +587,12 @@ def analyse(resort, raw, raw_base, models, ndays):
     def window(var, a, b):
         return [x for x in (at(var, i) for i in range(max(a, 0), min(b, n))) if x is not None]
 
+    def t_snow(b):
+        # gemiddelde temperatuur (gewogen naar sneeuwval) tijdens de sneeuw van de voorbije 48 u: bepaalt hoe droog het poeder is
+        ws = [(T[i], S[i]) for i in range(max(b - 48, 0), min(b + 10, n)) if S[i] > 0.05 and T[i] is not None]
+        tot = sum(w for _, w in ws)
+        return sum(t * w for t, w in ws) / tot if tot > 0 else None
+
     def sun_hours(b):
         # Uren zon op die dag: sunshine_duration van de modellen; zonder die waarde schat ik ze uit de bewolking.
         idx = [i for i in range(b, min(b + 24, n)) if (at("is_day", i) or 0) >= 0.5] or list(range(b + 8, min(b + 17, n)))
@@ -689,6 +631,7 @@ def analyse(resort, raw, raw_base, models, ndays):
             "temp": avg(window("temperature_2m", b + 9, b + 17)),
             "gust": max(window("wind_gusts_10m", b + 9, b + 17) or [0]),
             "cloud": avg(window("cloud_cover", b + 9, b + 17)),
+            "t_snow": t_snow(b),
             "sun_h": sun_hours(b),
             "fl": avg(window("freezing_level_height", b + 9, b + 17)),
             "fl_min": min(window("freezing_level_height", b, b + 24) or [0]),
@@ -771,6 +714,9 @@ def build_message(top, best, hours, ndays):
         dal = f", dal {d['fresh_b'][0]:.0f} cm" if d["fresh_b"] else ""
         lines.append(f"- {dag} {dt.day}/{dt.month}: {x['r']['name']}, score {sc}/100, "
                      f"{d['fresh'][0]:.0f} cm vers boven{dal}, {d['status']}")
+    for ps, x, d, ratio, cum in POWDER["items"][:2]:
+        lines += ["", f"Poeder-tip {x['r']['name']} ({dlabel(d['date'])}): {powder_quality(d.get('t_snow')) or 'poeder'}. "
+                      + (lambda t: t[0].upper() + t[1:])(slopes_advice(d, x["r"]["top_m"])[0]) + "."]
     if top and top[0]["ahead"][0] > 120:
         lines += ["", "Let op: zulke hoge cijfers kunnen een modelfout zijn. Kijk in het rapport bij Modelcontrole."]
     lines.append("")
@@ -1121,6 +1067,104 @@ def fmt(st):
     return "-" if not st else f"+{st[0]:.0f} cm ({st[1]:.0f}-{st[2]:.0f})"
 
 
+POWDER = {"items": [], "closed": []}
+DAGEN = ["ma", "di", "wo", "do", "vr", "za", "zo"]
+
+
+def dlabel(ds):
+    dt = datetime.strptime(ds, "%Y-%m-%d")
+    return f"{DAGEN[dt.weekday()]} {dt.day}/{dt.month}"
+
+
+def powder_quality(t):
+    if t is None:
+        return None
+    return ("droog, luchtig poeder" if t <= -8 else "goed poeder" if t <= -4
+            else "vochtigere, compactere sneeuw" if t <= -1 else "natte, zware sneeuw")
+
+
+def slopes_advice(d, top_m):
+    # Vuistregels op basis van zon, wind en temperatuur; een weermodel voorspelt niet per helling.
+    tips = []
+    sun, t, fl = d.get("sun_h"), d.get("temp"), d.get("fl")
+    if sun is not None and sun < 1:
+        tips.append("bewolkt, dus de zon speelt geen rol en alle expposities houden hun poeder (let op het zicht)")
+    elif sun is not None and sun >= 3 and (t is None or t > -9):
+        tips.append(f"{sun:.0f} u zon: kies noord-, noordwest- en noordoosthellingen (N/NW/NO), die in de schaduw blijven; "
+                    "zuidhellingen krijgen een zonnekorst")
+    elif sun is not None and sun >= 3:
+        tips.append(f"{sun:.0f} u zon maar erg koud: ook zuidhellingen houden hun poeder, vooral 's ochtends")
+    else:
+        tips.append("weinig zon: noordhellingen blijven het best, zuidhellingen kunnen licht verharden")
+    if d.get("lee") and d["fresh"][0] >= 10:
+        lee = "/".join(d["lee"])
+        if d["gust"] >= 45:
+            tips.append(f"door de wind ligt er meer sneeuw op de lijzijde ({lee}), maar daar zitten ook windpakketten "
+                        "(lawinegevaar); de windzijde is afgeblazen")
+        else:
+            tips.append(f"zwakke wind: iets meer sneeuw op de lijzijde ({lee})")
+    if fl is not None and fl > top_m - 400:
+        tips.append(f"sneeuwgrens rond {round(fl, -2):.0f} m: blijf boven ± {round(fl + 200, -2):.0f} m")
+    return tips
+
+
+def compute_powder(results):
+    cums = {id(x): (cellval(x, None, "total") or 0.0) for x in results}
+    vals = sorted(cums.values())
+    med = vals[len(vals) // 2] if vals else 0.0
+    items, closed = [], []
+    for x in results:
+        cum = cums[id(x)]
+        ratio = cum / med if med > 1 else 1.0
+        best = None
+        for d in x["days"]:
+            if d["status"] == "dicht" or d["fresh"][0] < 10:
+                continue
+            t = d.get("t_snow")
+            tb = 25 if (t is not None and t <= -8) else 18 if (t is not None and t <= -4) else 8 if (t is not None and t <= -1) else 0
+            ps = (min(d["fresh"][0], 50) / 50 * 50 + tb + 15 * max(0.0, min(1.0, (60 - d["gust"]) / 40))
+                  + 10 * max(0.0, min(1.0, (ratio - 1) / 0.5)))
+            if best is None or ps > best[0]:
+                best = (ps, d)
+        if best:
+            items.append((best[0], x, best[1], ratio, cum))
+        elif cum >= 20 and x["days"] and all(d["status"] == "dicht" for d in x["days"]):
+            closed.append((cum, x))
+    items.sort(key=lambda t: -t[0])
+    closed.sort(key=lambda t: -t[0])
+    POWDER["items"], POWDER["closed"] = items[:4], closed[:3]
+
+
+def powder_card():
+    it, closed = POWDER["items"], POWDER["closed"]
+    h = ["<section class='card'><h2>Samenvatting: waar ligt het poeder het best?</h2>"]
+    if not it:
+        h.append("<p>Geen open of mogelijk open gebied krijgt de komende dagen minstens 10 cm verse sneeuw.</p>")
+    else:
+        names = [f"<b>{escape(x['r']['name'])}</b> ({dlabel(d['date'])})" for _, x, d, _, _ in it]
+        h.append("<p>Het beste poeder verwacht ik in " + names[0]
+                 + (", gevolgd door " + ", ".join(names[1:]) if len(names) > 1 else "") + ".</p><ul>")
+        for ps, x, d, ratio, cum in it:
+            r = x["r"]
+            q = powder_quality(d.get("t_snow"))
+            parts = [f"{d['fresh'][0]:.0f} cm vers bovenaan"]
+            if q:
+                parts.append(f"{q} (± {d['t_snow']:.0f} °C tijdens de sneeuwval)")
+            parts.append(f"windstoten {d['gust']:.0f} km/u")
+            local = (f" Lokaal meer gevallen: {cum:.0f} cm in {len(x['days'])} dagen, {ratio:.1f}x de mediaan van alle gebieden."
+                     if ratio >= 1.3 and cum >= 20 else "")
+            h.append(f"<li><b>{escape(r['name'])}</b>, {dlabel(d['date'])}: {escape(', '.join(parts))}.{escape(local)}"
+                     f"<br><span class='fine'>Hellingen: {escape('; '.join(slopes_advice(d, r['top_m'])))}.</span>"
+                     f"{depth_html(r)}</li>")
+        h.append("</ul>")
+    if closed:
+        h.append("<p class='fine'>Veel sneeuw maar nog dicht: "
+                 + ", ".join(f"{escape(x['r']['name'])} (+{c:.0f} cm)" for c, x in closed) + ".</p>")
+    h.append("<p class='fine'>Gebaseerd op de weermodellen plus vuistregels (noordhellingen blijven in de schaduw, wind laadt de lijzijde, "
+             "koude sneeuw is droger). Een model voorspelt niet per helling. Lees altijd het SLF-bulletin.</p></section>")
+    return "".join(h)
+
+
 def render(results, top, best, models, hours, out_path, ndays):
     gen = now_local().strftime("%d/%m/%Y %H:%M")
     dates = [d["date"] for d in results[0]["days"]]
@@ -1130,6 +1174,7 @@ def render(results, top, best, models, hours, out_path, ndays):
          f"<title>Freeride-prognose Magic Pass</title><style>{CSS}</style></head><body><main>",
          f"<h1>Freeride-prognose Magic Pass</h1><p class='fine'>Gegenereerd {gen}. Modellen: {escape(', '.join(models))}. "
          f"Gemiddelde van de modellen; de spreiding staat tussen haakjes of in de tooltips.</p>"]
+    h.append(powder_card())
     h.append("<section class='card'><h2>Beste dagen en gebieden (open of mogelijk open)</h2><ul>")
     for sc, x, d in best:
         i = dates.index(d["date"])
@@ -1139,7 +1184,6 @@ def render(results, top, best, models, hours, out_path, ndays):
     if not best:
         h.append("<li>Geen enkel gebied is open of mogelijk open in deze periode.</li>")
     h.append("</ul></section>")
-    h.append(opening_card(results, now_local().strftime("%Y-%m-%d")))
     h.append(f"<section class='card'><h2>Sneeuw op komst, komende {hours} uur</h2><div class='wrap'><table>"
              "<tr><th>Gebied</th><th>Status</th><th>Bovenaan</th><th>Onderaan (dal)</th><th>Ligt nu (gemeten)</th><th>Sneeuwgrens</th><th>Windstoten</th><th>Lijzijde</th></tr>")
     for x in top:
@@ -1243,6 +1287,7 @@ def main():
         raw_b = [None] * len(resorts)
     results = [analyse(r, rw, rb, models, a.days) for r, rw, rb in zip(resorts, raw, raw_b)]
     attach_ahead(results, a.horizon)
+    compute_powder(results)
     top, best = summarize(results, a.horizon)
     render(results, top, best, models, a.horizon, a.out, a.days)
     print("Rapport:", a.out)
