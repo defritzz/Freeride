@@ -237,10 +237,12 @@ def parse_st_detail(text):
         m = re.search(pat, text)
         return float(m.group(1)) if m else None
     val = re.search(r"Depth of snow in resort(?: at (\d+) metres)?\s*(\d+)\s*cm", text)
+    top = re.search(r"Depth of snow on upper runs(?: at (\d+) metres)?\s*(\d+)\s*cm", text)
     upd = re.search(r"Last update:\s*([0-9.]+,\s*[0-9:]+)", text)
     return {"val": float(val.group(2)) if val else None,
             "val_m": int(val.group(1)) if val and val.group(1) else None,
-            "top": g(r"Depth of snow on upper runs\s*(\d+)\s*cm"),
+            "top": float(top.group(2)) if top else None,
+            "top_m": int(top.group(1)) if top and top.group(1) else None,
             "new_val": g(r"New snow in resort \(past 24h\)\s*(\d+)\s*cm"),
             "new_top": g(r"New snow in ski area \(past 24h\)\s*(\d+)\s*cm"),
             "updated": upd.group(1) if upd else None}
@@ -316,24 +318,23 @@ def attach_snowreports(resorts, base=ST_BASE):
           "Sneeuwrapporten: geen bruikbare gegevens (geen gemeten sneeuwhoogtes in het rapport).")
 
 
-def depth_plain(r):
-    st = r.get("st") or {}
-    parts = []
-    if st.get("val") is not None:
-        parts.append(f"dal {st['val']:.0f} cm")
-    if st.get("top") is not None:
-        parts.append(f"top {st['top']:.0f} cm")
-    return (", ligt nu (gemeten): " + ", ".join(parts)) if parts else ""
+def _alt(m, fallback):
+    return f"{m} m" if m else f"ca. {fallback} m"
 
 
 def depth_cell(r):
     st = r.get("st") or {}
     parts = []
     if st.get("val") is not None:
-        parts.append(f"dal {st['val']:.0f} cm" + (f" ({st['val_m']} m)" if st.get("val_m") else ""))
+        parts.append(f"dal {st['val']:.0f} cm ({_alt(st.get('val_m'), r['base_m'])})")
     if st.get("top") is not None:
-        parts.append(f"top {st['top']:.0f} cm")
-    return ", ".join(parts)
+        parts.append(f"top {st['top']:.0f} cm ({_alt(st.get('top_m'), r['top_m'])})")
+    return " · ".join(parts)
+
+
+def depth_plain(r):
+    c = depth_cell(r)
+    return f", sneeuw: {c}" if c else ""
 
 
 def depth_html(r):
@@ -341,11 +342,14 @@ def depth_html(r):
     if not c:
         return "<br><span class='fine'>geen sneeuwmeting gevonden</span>"
     st = r["st"]
-    new = ""
+    out = f"<br><span class='bl'>Sneeuw: {escape(c)}</span>"
     if st.get("new_val") is not None or st.get("new_top") is not None:
-        new = f"; nieuw in 24 u: dal {st.get('new_val') or 0:.0f} cm, top {st.get('new_top') or 0:.0f} cm"
-    upd = f" (bijgewerkt {st['updated']})" if st.get("updated") else ""
-    return f"<br><span class='bl'>Ligt nu, gemeten door het gebied: {escape(c)}{escape(new)}</span><span class='fine'>{escape(upd)}</span>"
+        nv, nt = st.get("new_val"), st.get("new_top")
+        out += (f"<br><span class='bl'>Nieuw in 24 u: dal {'-' if nv is None else f'{nv:.0f} cm'}"
+                f" · top {'-' if nt is None else f'{nt:.0f} cm'}</span>")
+    if st.get("updated"):
+        out += f"<br><span class='fine'>gemeten {escape(st['updated'])}</span>"
+    return out
 
 
 def api_get(params, tries=3):
@@ -593,6 +597,15 @@ def analyse(resort, raw, raw_base, models, ndays):
         tot = sum(w for _, w in ws)
         return sum(t * w for t, w in ws) / tot if tot > 0 else None
 
+    def last_snow(b):
+        # uren sinds de laatste sneeuwval op het moment dat je skiet (nu, of 9 u 's ochtends op die dag)
+        ref = max(now_i, b + 9)
+        ref = min(ref, n - 1)
+        for i in range(ref, -1, -1):
+            if S[i] >= 0.1:
+                return ref - i, ref == now_i
+        return None, ref == now_i
+
     def sun_hours(b):
         # Uren zon op die dag: sunshine_duration van de modellen; zonder die waarde schat ik ze uit de bewolking.
         idx = [i for i in range(b, min(b + 24, n)) if (at("is_day", i) or 0) >= 0.5] or list(range(b + 8, min(b + 17, n)))
@@ -632,6 +645,7 @@ def analyse(resort, raw, raw_base, models, ndays):
             "gust": max(window("wind_gusts_10m", b + 9, b + 17) or [0]),
             "cloud": avg(window("cloud_cover", b + 9, b + 17)),
             "t_snow": t_snow(b),
+            "last_snow": last_snow(b),
             "sun_h": sun_hours(b),
             "fl": avg(window("freezing_level_height", b + 9, b + 17)),
             "fl_min": min(window("freezing_level_height", b, b + 24) or [0]),
@@ -1141,7 +1155,8 @@ def powder_card():
     if not it:
         h.append("<p>Geen open of mogelijk open gebied krijgt de komende dagen minstens 10 cm verse sneeuw.</p>")
     else:
-        names = [f"<b>{escape(x['r']['name'])}</b> ({dlabel(d['date'])})" for _, x, d, _, _ in it]
+        ncl = lambda d: "n-open" if d["status"] == "open" else "n-maybe"
+        names = [f"<b class='{ncl(d)}'>{escape(x['r']['name'])}</b> ({dlabel(d['date'])})" for _, x, d, _, _ in it]
         h.append("<p>Het beste poeder verwacht ik in " + names[0]
                  + (", gevolgd door " + ", ".join(names[1:]) if len(names) > 1 else "") + ".</p><ul>")
         for ps, x, d, ratio, cum in it:
@@ -1153,7 +1168,14 @@ def powder_card():
             parts.append(f"windstoten {d['gust']:.0f} km/u")
             local = (f" Lokaal meer gevallen: {cum:.0f} cm in {len(x['days'])} dagen, {ratio:.1f}x de mediaan van alle gebieden."
                      if ratio >= 1.3 and cum >= 20 else "")
-            h.append(f"<li><b>{escape(r['name'])}</b>, {dlabel(d['date'])}: {escape(', '.join(parts))}.{escape(local)}"
+            last = ""
+            if d["status"] == "open":
+                hrs, is_now = d["last_snow"]
+                when = "" if is_now else f" (gerekend vanaf 9 u op {dlabel(d['date'])})"
+                txt = ("meer dan 2 dagen geleden" if hrs is None else "nu bezig" if hrs == 0 else f"{hrs} u geleden")
+                last = f"<br><b>Laatste sneeuwval: {txt}</b>{escape(when)}"
+            h.append(f"<li><b class='{ncl(d)}'>{escape(r['name'])}</b>, {dlabel(d['date'])}: {escape(', '.join(parts))}.{escape(local)}"
+                     f"{last}"
                      f"<br><span class='fine'>Hellingen: {escape('; '.join(slopes_advice(d, r['top_m'])))}.</span>"
                      f"{depth_html(r)}</li>")
         h.append("</ul>")
