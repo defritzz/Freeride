@@ -34,6 +34,7 @@ except Exception:  # geen tzdata: val terug op lokale tijd
 
 API = "https://api.open-meteo.com/v1/forecast"
 TZ = "Europe/Zurich"
+PAST = 5  # aantal dagen terug dat ik ophaal (voor de kaarten met de gevallen sneeuw)
 # MeteoSwiss ICON is het fijnst voor de Alpen, ECMWF/ICON/GFS geven spreiding.
 MODELS = ["meteoswiss_icon_seamless", "ecmwf_ifs025", "icon_seamless", "gfs_seamless"]
 HOURLY = ["temperature_2m", "precipitation", "snowfall", "freezing_level_height", "wind_speed_10m",
@@ -396,7 +397,7 @@ def fetch_all(resorts, days, models, demo=False, elev="top_m", hourly=None, batc
                 "longitude": ",".join(f"{r['lon']:.4f}" for r in b),
                 "elevation": ",".join(str(r[elev]) for r in b),
                 "hourly": ",".join(hourly), "models": ",".join(models),
-                "past_days": 2, "forecast_days": days, "timezone": TZ,
+                "past_days": PAST, "forecast_days": days, "timezone": TZ,
                 "wind_speed_unit": "kmh",
             })
             if isinstance(data, dict):
@@ -408,8 +409,8 @@ def fetch_all(resorts, days, models, demo=False, elev="top_m", hourly=None, batc
 
 def mock_batch(batch, days, models, hourly_vars, elev):
     # Synthetische data in exact het Open-Meteo-formaat (om offline te testen).
-    start = datetime.combine(now_local().date(), datetime.min.time()) - timedelta(days=2)
-    n = (days + 2) * 24
+    start = datetime.combine(now_local().date(), datetime.min.time()) - timedelta(days=PAST)
+    n = (days + PAST) * 24
     times = [(start + timedelta(hours=i)).strftime("%Y-%m-%dT%H:%M") for i in range(n)]
     res = []
     for r in batch:
@@ -423,8 +424,9 @@ def mock_batch(batch, days, models, hourly_vars, elev):
             cols = {v: [] for v in HOURLY}
             depth = 0.2
             for i in range(n):
-                d = i / 24
-                p = math.exp(-((d - 2.6) / 0.6) ** 2) + 0.7 * math.exp(-((d - 5.9) / 0.5) ** 2)
+                d = i / 24 - PAST  # 0 = vandaag 00:00
+                p = (math.exp(-((d - 0.6) / 0.6) ** 2) + 0.7 * math.exp(-((d - 3.9) / 0.5) ** 2)
+                     + 0.8 * math.exp(-((d + 2.5) / 0.7) ** 2))
                 diurn = 2.5 * math.sin((i % 24 - 9) / 24 * 2 * math.pi)
                 temp = -4.5 - 6.5 * (e - 2000) / 1000 + 3 * p + diurn
                 precip = max(0, 2.2 * p * west * (0.5 + alt) * bias * (0.7 + 0.6 * rnd.random()))  # mm per uur
@@ -620,6 +622,14 @@ def analyse(resort, raw, raw_base, models, ndays):
     today = now_local().strftime("%Y-%m-%d")
     nowt = now_local().strftime("%Y-%m-%dT%H:00")
     now_i = next((i for i, t in enumerate(times) if t >= nowt), 0)
+    past = []
+    for k in range(PAST - 1, -1, -1):  # k=0 is vandaag, tot nu
+        ds = (now_local().date() - timedelta(days=k)).strftime("%Y-%m-%d")
+        if ds in base:
+            b0 = base[ds]
+            end = b0 + 24 if k > 0 else max(now_i, b0 + 1)
+            past.append({"date": ds, "partial": k == 0, "total": snow_sum(b0, end)[0],
+                         "total_b": snow_sum_b(b0, end)[0] if snow_sum_b else None})
     days = []
     for ds in sorted(base):
         if ds < today or len(days) >= ndays:
@@ -657,7 +667,7 @@ def analyse(resort, raw, raw_base, models, ndays):
         if d["rain_b"] >= 3:
             d["flags"].append(f"onderaan regen (ca. {d['rain_b']:.0f} mm): natte, zware afdaling naar het dal")
         days.append(d)
-    return {"r": resort, "days": days, "ahead": None, "ahead_b": None, "now_i": now_i, "models_P": names_P, "models_S": names_S, "native_fn": native,
+    return {"r": resort, "days": days, "ahead": None, "ahead_b": None, "past": past, "now_i": now_i, "models_P": names_P, "models_S": names_S, "native_fn": native,
             "snow_fn": snow_sum, "snow_fn_b": snow_sum_b}
 
 
@@ -967,18 +977,19 @@ def heat(pts, W, H, cols=48):
     return "".join(f'<path class="{k}" d="{"".join(v)}"/>' for k, v in paths.items())
 
 
-def cellval(x, di, key):
-    # di=None: gecumuleerd over alle dagen
+def cellval(x, di, key, series="days"):
+    # di=None: gecumuleerd over alle dagen van de reeks ("days" = prognose, "past" = voorbije dagen)
+    arr = x[series]
     if di is None:
-        vs = [(d[key][0] if isinstance(d[key], tuple) else d[key]) for d in x["days"] if d[key] is not None]
+        vs = [(d[key][0] if isinstance(d[key], tuple) else d[key]) for d in arr if d[key] is not None]
         return sum(vs) if vs else None
-    if di >= len(x["days"]):
+    if di >= len(arr):
         return None
-    v = x["days"][di][key]
+    v = arr[di][key]
     return v[0] if isinstance(v, tuple) else v
 
 
-def svg_map(results, di=None, W=420, nlab=3):
+def svg_map(results, di=None, W=420, nlab=3, series="days"):
     H = int(W * (LAT1 - LAT0) * 111 / ((LON1 - LON0) * 76))
     px = lambda lon: (lon - LON0) / (LON1 - LON0) * W
     py = lambda lat: (LAT1 - lat) / (LAT1 - LAT0) * H
@@ -991,7 +1002,7 @@ def svg_map(results, di=None, W=420, nlab=3):
         out.append(f'<line x1="0" y1="{py(lat):.1f}" x2="{W}" y2="{py(lat):.1f}" class="ch"/>'
                    f'<text x="2" y="{py(lat) - 2:.1f}" class="gl">{lat}°N</text>')
     for layer, key in (("top", "total"), ("base", "total_b")):
-        rows = [(v, x) for x in results for v in [cellval(x, di, key)] if v is not None]
+        rows = [(v, x) for x in results for v in [cellval(x, di, key, series)] if v is not None]
         ranked = sorted(rows, key=lambda t: -t[0])
         named = {id(x) for v, x in ranked[:nlab] if v >= 5}
         out.append(f'<g class="L {layer}">' + heat([(x["r"]["lon"], x["r"]["lat"], v) for v, x in rows], W, H))
@@ -1187,6 +1198,22 @@ def powder_card():
     return "".join(h)
 
 
+LEG_COL = {'h1':'#cfe6ff','h2':'#9fcbff','h3':'#6fb0ff','h4':'#3f8bf0','h5':'#2f5fd0','h6':'#6a3fc8','h7':'#a02fb5','h8':'#d6336c','h9':'#8a1f63'}
+
+
+def maps_card(title, mid, results, series, labels, cum_title, note):
+    h = [f"<section class='card'><h2>{title}</h2><div class='tg' data-for='{mid}'>"
+         "<button class='on' onclick=\"sw(this,'top')\">Bovenaan</button>"
+         "<button onclick=\"sw(this,'base')\">Onderaan (dal)</button></div>"
+         "<div class='lg'>" + "".join(f"<span style='background:{LEG_COL[k]}'>{t}</span>" for t, k in LEGEND) + "</div>"
+         f"<div class='maps' id='{mid}'>"]
+    h.append(f"<div class='wide'><h3>{cum_title}</h3>{svg_map(results, None, 560, 7, series)}</div>")
+    for i in range(min(5, len(labels))):
+        h.append(f"<div><h3>{labels[i]}</h3>{svg_map(results, i, 420, 3, series)}</div>")
+    h.append(f"</div><p class='fine'>{note}</p></section>")
+    return "".join(h)
+
+
 def render(results, top, best, models, hours, out_path, ndays):
     gen = now_local().strftime("%d/%m/%Y %H:%M")
     dates = [d["date"] for d in results[0]["days"]]
@@ -1214,23 +1241,17 @@ def render(results, top, best, models, hours, out_path, ndays):
         h.append(f"<tr><td>{escape(r['name'])}</td><td>{d0['status']}<br><span class='fine'>{escape(live_txt(r))}</span></td><td>{r['top_m']} m: {fmt(x['ahead'])}</td>"
                  f"<td>{r['base_m']} m: {fmt(x['ahead_b'])}</td><td class='bl'>{escape(depth_cell(r)) or '-'}</td><td>{d0['fl_min']:.0f} m</td><td>{d0['gust']:.0f} km/u</td>"
                  f"<td>{'/'.join(d0['lee']) if d0['lee'] else '-'}</td></tr>")
-    h.append("</table></div></section><section class='card'><h2>Sneeuwkaarten: nieuwe sneeuw per dag (cm)</h2>"
-             "<div class='tg'><button id='bt' class='on' onclick=\"sw('top')\">Bovenaan</button>"
-             "<button id='bb' onclick=\"sw('base')\">Onderaan (dal)</button></div>"
-             "<div class='lg'>" + "".join(f"<span class='{k}' style='background:var(--lg)' data-k='{k}'>{t}</span>" for t, k in LEGEND) +
-             "</div><div class='maps'>")
-    h.append(f"<div class='wide'><h3>Totaal komende {len(dates)} dagen (gecumuleerd), met de gebieden met de meeste sneeuw</h3>"
-             f"{svg_map(results, None, 560, 7)}</div>")
-    for i in range(min(5, len(dates))):
-        h.append(f"<div><h3>{lab[i]}</h3>{svg_map(results, i)}</div>")
-    h.append("</div><p class='fine'>Kleur = geschatte nieuwe sneeuw (cm) over die dag, geïnterpoleerd tussen de gebieden en enkel getoond "
-             "binnen ~22 km van een gebied. Stip = gebied (gestippeld = nog dicht), cijfer = cm bij de grote gebieden. Rode lijn = snelweg, grijze lijn = hoofdweg. "
-             "Dit is een model, geen meting.</p>"
-             "<script>function sw(l){document.querySelector('.maps').classList.toggle('show-base',l==='base');"
-             "document.getElementById('bt').classList.toggle('on',l==='top');document.getElementById('bb').classList.toggle('on',l==='base');}"
-             "var c={h1:'#cfe6ff',h2:'#9fcbff',h3:'#6fb0ff',h4:'#3f8bf0',h5:'#2f5fd0',h6:'#6a3fc8',h7:'#a02fb5',h8:'#d6336c',h9:'#8a1f63'};"
-             "document.querySelectorAll('.lg span').forEach(function(e){e.style.background=c[e.dataset.k];e.style.setProperty('--lg',c[e.dataset.k]);});"
-             "</script></section>")
+    h.append("</table></div></section>")
+    common = ("Kleur = geïnterpoleerd tussen de gebieden en enkel getoond binnen ~22 km van een gebied. Stip = gebied (gestippeld = nog dicht), "
+              "cijfer = cm bij de grote gebieden. Rode lijn = snelweg, grijze lijn = hoofdweg. Dit is een model, geen meting.")
+    h.append(maps_card("Sneeuwkaarten: nieuwe sneeuw per dag (cm)", "mA", results, "days", lab,
+                       f"Totaal komende {len(dates)} dagen (gecumuleerd), met de gebieden met de meeste sneeuw",
+                       "Geschatte nieuwe sneeuw (cm) per dag. " + common))
+    plab = ["vandaag (tot nu)" if q["partial"] else dlabel(q["date"]) for q in results[0]["past"]]
+    h.append(maps_card("Sneeuwkaarten: gevallen sneeuw de laatste 5 dagen (cm)", "mB", results, "past", plab,
+                       f"Totaal laatste {len(plab)} dagen (gecumuleerd), met de gebieden met de meeste sneeuw",
+                       "Gevallen sneeuw (cm) per dag, berekend uit de modelgegevens (neerslag en temperatuur) van de voorbije dagen; "
+                       "vandaag telt tot nu. " + common))
     h.append("<section class='card'><h2>Alle gebieden, score per dag</h2><div class='wrap'><table><tr><th>Gebied</th><th>Top</th><th>Status</th>"
              + "".join(f"<th>{l}</th>" for l in lab) + "</tr>")
     order = sorted(results, key=lambda x: -max((d["score"] for d in x["days"] if d["status"] != "dicht"), default=-1))
@@ -1266,6 +1287,9 @@ def render(results, top, best, models, hours, out_path, ndays):
                 h.append(f"<tr><td>{escape(x['r']['name'])}</td><td>{label} ({el} m)</td><td>{escape(nm)}</td><td>{v:.0f}</td><td>{natt}</td></tr>")
     h.append("</table></div></section>")
     h.append("<p class='fine'>Dit is een weermodelindicatie, geen lawineadvies. Lees het SLF-bulletin (slf.ch) en check liftstatus en openingen bij de bergbaan.</p>")
+    h.append("<script>function sw(b,l){var g=b.parentNode,m=document.getElementById(g.dataset.for);"
+             "m.classList.toggle('show-base',l==='base');var s=g.querySelectorAll('button');"
+             "s[0].classList.toggle('on',l==='top');s[1].classList.toggle('on',l==='base');}</script>")
     h.append("</main></body></html>")
     Path(out_path).write_text("".join(h), encoding="utf-8")
 
